@@ -983,6 +983,44 @@
     } catch (err) {
       // Navigation is a convenience: the list stays valid even if the editor refuses to move.
     }
+    // The cursor does not move where the text cannot be changed (view and comment modes: approvers
+    // after their decision, later stages, the owner on the route), so the document is also scrolled
+    // to the line of the change. Where the cursor did move, the line is already on screen.
+    revealChange(api, raw, index);
+  }
+
+  function revealChange(api, raw, index) {
+    try {
+      var change = (api.asc_GetTrackRevisionsReportByAuthors()[raw] || [])[index];
+      var at = change && changeAnchor(api, change);
+      var control = api.WordControl;
+      var drawing = logicDocument(api).getDrawingDocument();
+      if (!at || !control || !drawing) return;
+      if (at.page < drawing.m_lDrawingFirst || at.page > drawing.m_lDrawingEnd) {
+        if (control.GoToPage) control.GoToPage(at.page);
+        else if (api.goToPage) api.goToPage(at.page);
+      }
+      window.setTimeout(function () { scrollToLine(api, at); }, 0);
+    } catch (err) {
+      // the document is being rebuilt; the next click will find the change
+    }
+  }
+
+  // Brings the line into the upper third of the document view unless it is already visible.
+  function scrollToLine(api, at) {
+    try {
+      var control = api.WordControl;
+      var scroll = control && control.m_oScrollVerApi;
+      var drawing = logicDocument(api).getDrawingDocument();
+      var sdk = window.parent.document.getElementById('editor_sdk');
+      if (!scroll || !scroll.scrollByY || !drawing || !sdk) return;
+      var point = drawing.ConvertCoordsToCursorWR(at.x, at.y, at.page);
+      var height = sdk.clientHeight;
+      if (point.Y >= 40 && point.Y <= height - 60) return;
+      scroll.scrollByY(point.Y - height / 3);
+    } catch (err) {
+      // scrolling is a convenience only
+    }
   }
 
   // Bursts of events (typing, a batch of co-author changes) collapse into one refresh.
