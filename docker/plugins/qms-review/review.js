@@ -1078,4 +1078,216 @@
   window.Asc.plugin.event_onKeyDown = soon;
   window.Asc.plugin.event_onClick = soon;
   window.Asc.plugin.event_onTargetPositionChanged = soon;
+  // Loaded inside the Officier review panel. Only the portal that owns this editor frame may navigate it.
+  var journalEditorFrame = window.parent;
+  var journalOrigins = ['https://corp.emg.kmg.kz', 'https://myemg.emg.kmg.kz'];
+  var journalFormatTypes = {
+    rPrChange: ['TextPr', 'ParaPr'],
+    pPrChange: ['ParaPr'],
+    numberingChange: ['ParaPr'],
+    sectPrChange: ['ParaPr'],
+    tblPrChange: ['TablePr'],
+    tblGridChange: ['TablePr'],
+    tblPrExChange: ['TablePr', 'TableRowPr'],
+    trPrChange: ['TableRowPr'],
+    tcPrChange: ['TableRowPr']
+  };
+
+  function journalText(value) {
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  function journalSameAuthor(target, raw, id) {
+    var author = parseAuthor(raw || '');
+    var stage = STAMP.exec(author.stamp);
+    return (!target.authorName || journalText(target.authorName) === journalText(author.name)) &&
+      (!target.authorUserId || !id || String(target.authorUserId) === String(id)) &&
+      (!target.round || (stage && Number(stage[1]) === target.round)) &&
+      (!target.stageNo || (stage && Number(stage[2]) === target.stageNo));
+  }
+
+  function journalSameSecond(expected, actual) {
+    return !Number.isFinite(expected) || (actual != null && actual !== '' &&
+      Math.floor(Number(actual) / 1000) === Math.floor(expected / 1000));
+  }
+
+  function journalChangeTypeMatches(target, change, kind) {
+    var type = typeName(change.get_Type());
+    if (kind === 'FORMAT') {
+      var candidates = journalFormatTypes[target.scope] || ['TextPr', 'ParaPr', 'TablePr', 'TableRowPr'];
+      return candidates.indexOf(type) !== -1;
+    }
+    if (target.scope === 'table-row') return type === (kind === 'INSERT' ? 'RowsAdd' : 'RowsRem');
+    var expected = journalText(kind === 'INSERT' ? target.textAfter : target.textBefore);
+    if (type === (kind === 'INSERT' ? 'ParaAdd' : 'ParaRem')) return !expected;
+    return type === (kind === 'INSERT' ? 'TextAdd' : 'TextRem') &&
+      expected && journalText(valueText(change.get_Value())) === expected;
+  }
+
+  function journalParagraphAt(doc, target) {
+    var anchor = target.anchor;
+    if (!anchor || anchor.part !== 'word/document.xml' || !Number.isInteger(anchor.paragraph) || anchor.paragraph < 0) return null;
+    if (target.scope && ['paragraph', 'rPrChange', 'pPrChange', 'numberingChange'].indexOf(target.scope) === -1) return null;
+    // Do not use the document's cached paragraph list, which can include shapes. The gateway counts body paragraphs only.
+    var paragraphs = [];
+    var options = {All: true, Shapes: false, OnlyMainDocument: true};
+    (doc.Content || []).some(function (element) {
+      if (element.GetAllParagraphs) element.GetAllParagraphs(options, paragraphs);
+      return paragraphs.length > anchor.paragraph;
+    });
+    return paragraphs[anchor.paragraph] || null;
+  }
+
+  function journalChooseChange(changes, paragraph, target) {
+    var context = journalText(target.context);
+    var matchesContext = function (change) {
+      var element = change.GetElement();
+      return element && element.GetText && journalText(element.GetText({Numbering: false})).indexOf(context) === 0;
+    };
+    var sameParagraph = changes.filter(function (change) { return change.GetElement() === paragraph; });
+    if (sameParagraph.length && (!context || sameParagraph.some(matchesContext))) {
+      // The gateway reports formatting of the same author, moment and scope in one paragraph as one card.
+      if (sameParagraph.length === 1 || target.type === 'FORMAT') return sameParagraph[0];
+    }
+    if (context) {
+      var withContext = changes.filter(matchesContext);
+      if (withContext.length) return withContext.length === 1 ? withContext[0] : null;
+    }
+    // A nearby collaboration edit may have changed the surrounding text. A unique live text change still identifies its place.
+    if (changes.length === 1 && (target.type !== 'FORMAT' || !context)) return changes[0];
+    return null;
+  }
+
+  function journalLocateChange(api, doc, target) {
+    var report = api.asc_GetTrackRevisionsReportByAuthors();
+    var kinds = target.type === 'REPLACE' ? ['DELETE', 'INSERT'] : [target.type];
+    var candidates = kinds.map(function () { return []; });
+    Object.keys(report).forEach(function (author) {
+      report[author].forEach(function (change) {
+        if (!journalSameAuthor(target, author, change.get_UserId()) ||
+            !journalSameSecond(target.date, change.get_DateTime())) return;
+        kinds.forEach(function (kind, index) {
+          if (journalChangeTypeMatches(target, change, kind)) candidates[index].push(change);
+        });
+      });
+    });
+    var paragraph = journalParagraphAt(doc, target);
+    if (kinds.length > 1) {
+      if (!candidates[0].length) return journalChooseChange(candidates[1], paragraph, target);
+      var insertions = new Set(candidates[1].map(function (change) { return change.GetElement(); }));
+      var paired = candidates[0].filter(function (change) { return insertions.has(change.GetElement()); });
+      if (paired.length) return journalChooseChange(paired, paragraph, target);
+    }
+    return journalChooseChange(candidates[0], paragraph, target);
+  }
+
+  function journalLocateComment(api, target) {
+    var text = journalText(target.text);
+    var quote = journalText(target.anchorText);
+    var candidates = commentEntries(api).filter(function (comment) {
+      var data = comment.GetData();
+      return journalSameAuthor(target, data.GetUserName(), data.GetUserId()) &&
+        (journalSameSecond(target.date, data.m_sOOTime) || journalSameSecond(target.date, data.m_sTime)) &&
+        journalText(data.GetText()) === text;
+    });
+    // The file report omits tracked deletions from the quote, while the editor may include them.
+    if (candidates.length > 1 && quote) {
+      candidates = candidates.filter(function (comment) {
+        return journalText(comment.GetData().GetQuoteText()) === quote;
+      });
+    }
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
+  function journalRevealLine(api, at) {
+    if (!at) return false;
+    var drawing = logicDocument(api).getDrawingDocument();
+    var control = api.WordControl;
+    if (!drawing || !control) return false;
+    if (at.page < drawing.m_lDrawingFirst || at.page > drawing.m_lDrawingEnd) {
+      if (control.GoToPage) control.GoToPage(at.page);
+      else if (api.goToPage) api.goToPage(at.page);
+    }
+    window.setTimeout(function () { scrollToLine(api, at); }, 0);
+    return true;
+  }
+
+  function journalRevealChange(api, doc, change) {
+    var at = changeAnchor(api, change);
+    var table = change.GetElement();
+    if (!at && table && table.GetRow) {
+      var rowIndex = change.GetStartPos();
+      var row = Number.isInteger(rowIndex) ? table.GetRow(rowIndex) : null;
+      var cell = row && row.Get_Cell(0);
+      var paragraph = cell ? cell.Content.Get_FirstParagraph() : table.Get_FirstParagraph();
+      if (paragraph) at = changeAnchor(api, {GetElement: function () { return paragraph; }});
+    }
+    var selected = false;
+    try {
+      if (doc.private_SelectRevisionChange) {
+        doc.private_SelectRevisionChange(change, true);
+        doc.UpdateSelection(false);
+        doc.UpdateInterface(true);
+        selected = true;
+      }
+    } catch (err) {
+      // In the viewer, a change may be scrolled into view even when selection is disabled.
+    }
+    return journalRevealLine(api, at) || selected;
+  }
+
+  function journalRevealComment(api, doc, comment) {
+    var mark = doc.TableId.Get_ById(comment.GetRangeStart());
+    var paragraph = mark && mark.GetParagraph();
+    var position = paragraph && paragraph.GetPosByElement(mark);
+    // For repeated headers and footers the editor knows which page the comment belongs to.
+    var at = comment.m_oStartInfo && comment.m_oStartInfo.H > 0 ? commentAnchor(comment) : null;
+    // SelectComment's cursor movement can miss a mark nested in a hyperlink or content control.
+    if (!at && position) {
+      at = changeAnchor(api, {
+        GetElement: function () { return paragraph; },
+        GetStartPos: function () { return position; }
+      });
+    }
+    if (!at) return position ? 'loading' : 'missing';
+    doc.SelectComment(comment.GetId(), false);
+    return journalRevealLine(api, at) ? 'found' : 'missing';
+  }
+
+  function journalNavigate(target) {
+    var api = editorApi();
+    var doc = api && logicDocument(api);
+    if (!doc || api.isDocumentLoadComplete === false) return 'loading';
+    if (target.kind === 'change' && target.change && ['INSERT', 'DELETE', 'REPLACE', 'FORMAT'].indexOf(target.change.type) !== -1) {
+      var change = journalLocateChange(api, doc, target.change);
+      if (!change) return 'missing';
+      return journalRevealChange(api, doc, change) ? 'found' : 'missing';
+    }
+    if (target.kind === 'comment' && target.comment && typeof target.comment.text === 'string') {
+      var comment = journalLocateComment(api, target.comment);
+      return comment ? journalRevealComment(api, doc, comment) : 'missing';
+    }
+    return 'missing';
+  }
+
+  function journalReceiveMessage(event) {
+    if (event.source !== journalEditorFrame.parent || journalOrigins.indexOf(event.origin) === -1 || event.ports.length !== 1) return;
+    var message = event.data;
+    if (!message || message.type !== 'qms-review-navigate' || !message.target || typeof message.target !== 'object') return;
+    var status;
+    try {
+      status = journalNavigate(message.target);
+    } catch (err) {
+      status = 'loading';
+    }
+    var port = event.ports[0];
+    port.postMessage({status: status});
+    port.close();
+  }
+
+  journalEditorFrame.addEventListener('message', journalReceiveMessage);
+  window.addEventListener('pagehide', function () {
+    journalEditorFrame.removeEventListener('message', journalReceiveMessage);
+  });
+
 })(window);
